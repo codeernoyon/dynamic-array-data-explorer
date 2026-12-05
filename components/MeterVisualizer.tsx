@@ -1,6 +1,13 @@
 "use client";
 
-import { ChangeEvent, useMemo, useRef, useState } from "react";
+import {
+  ChangeEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 
 type DynamicRecord = Record<string, unknown>;
 
@@ -73,24 +80,12 @@ function formatCellValue(val: unknown): string {
   if (val === null || val === undefined) return "-";
   if (typeof val === "object") {
     try {
-      return JSON.stringify(val, null, 2);
+      return JSON.stringify(val);
     } catch {
       return String(val);
     }
   }
   return String(val);
-}
-
-// Detect whether a record has heavy fields or nested objects/long text
-function isHeavyRecord(item: DynamicRecord): boolean {
-  const entries = Object.entries(item);
-  if (entries.length > 8) return true;
-
-  return entries.some(([key, val]) => {
-    if (val !== null && typeof val === "object") return true;
-    const strVal = formatCellValue(val);
-    return key.toLowerCase() === "description" || strVal.length > 75;
-  });
 }
 
 // Convert edited string input back into number, boolean, null, or string
@@ -569,6 +564,9 @@ export default function CodeToVisualizerPage() {
   const [searchTerm, setSearchTerm] = useState<string>("");
   const [copiedCode, setCopiedCode] = useState<boolean>(false);
 
+  // Adaptive card column count: 3 default -> 2 if content overflows -> 1 if still overflowing
+  const [cardColumns, setCardColumns] = useState<1 | 2 | 3>(3);
+
   // API endpoint input and fetch status state
   const [apiUrl, setApiUrl] = useState<string>("");
   const [isFetchingApi, setIsFetchingApi] = useState<boolean>(false);
@@ -584,6 +582,7 @@ export default function CodeToVisualizerPage() {
   const gutterRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const cardGridRef = useRef<HTMLDivElement | null>(null);
 
   const codeLines = useMemo(() => rawCode.split("\n"), [rawCode]);
 
@@ -598,6 +597,7 @@ export default function CodeToVisualizerPage() {
     setEditingIndex(null);
     setDraftRecord({});
     setApiStatusMsg("");
+    setCardColumns(3);
     const result = parseAnyArray(rawCode);
     setRecords(result.data);
     setParseError(result.error);
@@ -608,6 +608,7 @@ export default function CodeToVisualizerPage() {
     setDraftRecord({});
     setApiStatusMsg("");
     setUploadedFileName("");
+    setCardColumns(3);
     setRawCode(DEFAULT_CODE);
     const result = parseAnyArray(DEFAULT_CODE);
     setRecords(result.data);
@@ -619,6 +620,7 @@ export default function CodeToVisualizerPage() {
     setDraftRecord({});
     setApiStatusMsg("");
     setUploadedFileName("");
+    setCardColumns(3);
     setRawCode("");
     setRecords([]);
     setParseError(null);
@@ -668,6 +670,7 @@ export default function CodeToVisualizerPage() {
       setDraftRecord({});
       setApiStatusMsg("");
       setUploadedFileName(file.name);
+      setCardColumns(3);
       setRawCode(serialized);
       setRecords(normalized);
       setParseError(null);
@@ -702,6 +705,7 @@ export default function CodeToVisualizerPage() {
     setParseError(null);
     setEditingIndex(null);
     setDraftRecord({});
+    setCardColumns(3);
 
     try {
       const response = await fetch(trimmedUrl);
@@ -822,11 +826,73 @@ export default function CodeToVisualizerPage() {
       );
   }, [records, searchTerm]);
 
-  // Switch grid to 1-column when dataset or records contain heavy/nested data
-  const hasHeavyDataset = useMemo(
-    () => filteredRecords.some(({ item }) => isHeavyRecord(item)),
-    [filteredRecords],
-  );
+  // Measure rendered cards against viewport/content overflow and step down columns (3 -> 2 -> 1)
+  const evaluateCardOverflow = useCallback(() => {
+    if (viewMode !== "card" || !cardGridRef.current) return;
+
+    const cards = Array.from(
+      cardGridRef.current.querySelectorAll<HTMLElement>(
+        "[data-visualizer-card='true']",
+      ),
+    );
+    if (cards.length === 0) return;
+
+    const maxComfortableHeight = Math.max(460, window.innerHeight * 0.78);
+    const hasOverflowingCard = cards.some((card) => {
+      const rect = card.getBoundingClientRect();
+      const horizontalOverflow = card.scrollWidth > card.clientWidth + 2;
+      const verticalOverflow =
+        card.scrollHeight > maxComfortableHeight ||
+        rect.height > maxComfortableHeight;
+      return horizontalOverflow || verticalOverflow;
+    });
+
+    if (hasOverflowingCard) {
+      setCardColumns((prev) => (prev === 3 ? 2 : prev === 2 ? 1 : 1));
+    }
+  }, [viewMode]);
+
+  useEffect(() => {
+    if (viewMode !== "card") return;
+
+    // Reset to default 3 columns whenever dataset, search, or edit state changes
+    setCardColumns(3);
+  }, [viewMode, records, searchTerm, editingIndex]);
+
+  useEffect(() => {
+    if (viewMode !== "card" || !cardGridRef.current) return;
+
+    const rafId = requestAnimationFrame(() => {
+      evaluateCardOverflow();
+    });
+
+    const observer = new ResizeObserver(() => {
+      evaluateCardOverflow();
+    });
+
+    observer.observe(cardGridRef.current);
+    for (const el of Array.from(
+      cardGridRef.current.querySelectorAll<HTMLElement>(
+        "[data-visualizer-card='true']",
+      ),
+    )) {
+      observer.observe(el);
+    }
+
+    window.addEventListener("resize", evaluateCardOverflow);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      observer.disconnect();
+      window.removeEventListener("resize", evaluateCardOverflow);
+    };
+  }, [
+    viewMode,
+    cardColumns,
+    filteredRecords,
+    editingIndex,
+    evaluateCardOverflow,
+  ]);
 
   // Build nearby line window for error inspection
   const errorContextLines = useMemo(() => {
@@ -845,12 +911,19 @@ export default function CodeToVisualizerPage() {
     return rows;
   }, [parseError, codeLines]);
 
+  const cardGridClass =
+    cardColumns === 1
+      ? "grid-cols-1"
+      : cardColumns === 2
+        ? "grid-cols-1 md:grid-cols-2"
+        : "grid-cols-1 md:grid-cols-2 2xl:grid-cols-3";
+
   return (
     <main className="min-h-screen w-full bg-[#060913] text-slate-100 selection:bg-indigo-500/30 selection:text-indigo-200">
       {/* Subtle top ambient glow */}
       <div className="pointer-events-none fixed inset-x-0 top-0 h-72 bg-gradient-to-b from-indigo-500/10 via-cyan-500/5 to-transparent" />
 
-      <div className="relative w-full max-w-[1640px] mx-auto px-3 py-5 sm:px-6 sm:py-7 lg:px-8 space-y-6">
+      <div className="relative w-full  mx-auto px-3 py-5 sm:px-6 sm:py-7 lg:px-8 space-y-6">
         {/* Modern Header & KPI Strip */}
         <header className="rounded-2xl border border-white/15 bg-slate-900/80 backdrop-blur-xl p-4 sm:p-6 shadow-2xl shadow-black/30">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
@@ -1284,22 +1357,18 @@ export default function CodeToVisualizerPage() {
                 </div>
               </div>
             ) : (
-              <div
-                className={`grid grid-cols-1 gap-4 ${
-                  hasHeavyDataset ? "" : "md:grid-cols-2 2xl:grid-cols-3"
-                }`}
-              >
+              <div ref={cardGridRef} className={`grid gap-4 ${cardGridClass}`}>
                 {filteredRecords.map(({ item, index }) => {
                   const entries = Object.entries(item);
                   const primaryEntry = entries[0];
                   const secondaryEntry = entries[1];
                   const restEntries = entries.slice(2);
                   const isEditing = editingIndex === index;
-                  const heavyCard = isHeavyRecord(item);
 
                   return (
                     <article
                       key={index}
+                      data-visualizer-card="true"
                       className="group relative overflow-hidden rounded-2xl border border-cyan-400/30 ring-1 ring-inset ring-white/10 hover:border-cyan-400/75 bg-gradient-to-b from-slate-900/95 to-[#090e1c] flex flex-col justify-between shadow-xl shadow-black/35 transition"
                     >
                       {/* Top gradient accent bar */}
@@ -1331,11 +1400,7 @@ export default function CodeToVisualizerPage() {
                         </div>
 
                         {isEditing ? (
-                          <div
-                            className={`grid grid-cols-1 gap-2.5 rounded-xl border border-cyan-400/30 bg-slate-950/85 p-3 ${
-                              heavyCard ? "sm:grid-cols-2 lg:grid-cols-3" : ""
-                            }`}
-                          >
+                          <div className="space-y-2.5 rounded-xl border border-cyan-400/30 bg-slate-950/85 p-3">
                             {entries.map(([key]) => (
                               <div key={key} className="space-y-1">
                                 <label className="block font-mono text-xs text-cyan-300">
@@ -1355,7 +1420,7 @@ export default function CodeToVisualizerPage() {
                               </div>
                             ))}
 
-                            <div className="sm:col-span-2 lg:col-span-3 flex items-center justify-end gap-2 pt-2">
+                            <div className="flex items-center justify-end gap-2 pt-2">
                               <button
                                 type="button"
                                 onClick={handleCancelEdit}
@@ -1386,63 +1451,22 @@ export default function CodeToVisualizerPage() {
                               </div>
                             )}
 
-                            {/* Field Layout: Clean List for Normal Cards, Multi-Column + Scrollable Box for Heavy Data */}
+                            {/* Remaining Dynamic Key-Value Pairs */}
                             {restEntries.length > 0 && (
-                              <div
-                                className={
-                                  heavyCard
-                                    ? "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5"
-                                    : "divide-y divide-slate-800/80 rounded-xl border border-slate-700/80 bg-slate-950/75 overflow-hidden"
-                                }
-                              >
-                                {restEntries.map(([key, val]) => {
-                                  const isComplex =
-                                    typeof val === "object" && val !== null;
-                                  const textVal = formatCellValue(val);
-                                  const isLongText =
-                                    key.toLowerCase() === "description" ||
-                                    textVal.length > 75;
-
-                                  if (!heavyCard) {
-                                    return (
-                                      <div
-                                        key={key}
-                                        className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 px-3.5 py-2 hover:bg-white/[0.02] transition"
-                                      >
-                                        <span className="font-mono text-xs text-slate-400 shrink-0">
-                                          {key}
-                                        </span>
-                                        <span className="text-xs sm:text-sm font-medium text-slate-100 sm:text-right break-words">
-                                          {textVal}
-                                        </span>
-                                      </div>
-                                    );
-                                  }
-
-                                  return (
-                                    <div
-                                      key={key}
-                                      className={`rounded-xl border border-slate-800 bg-slate-950/80 px-3.5 py-2.5 ${
-                                        isComplex || isLongText
-                                          ? "sm:col-span-2 lg:col-span-3"
-                                          : ""
-                                      }`}
-                                    >
-                                      <span className="font-mono text-xs text-slate-400 block mb-1">
-                                        {key}
-                                      </span>
-                                      {isComplex ? (
-                                        <pre className="max-h-32 overflow-y-auto rounded-lg border border-slate-800/90 bg-[#050814] p-2.5 font-mono text-xs text-cyan-200 whitespace-pre-wrap break-words leading-relaxed">
-                                          {textVal}
-                                        </pre>
-                                      ) : (
-                                        <p className="max-h-24 overflow-y-auto text-xs sm:text-sm font-medium text-slate-100 leading-relaxed break-words">
-                                          {textVal}
-                                        </p>
-                                      )}
-                                    </div>
-                                  );
-                                })}
+                              <div className="divide-y divide-slate-800/80 rounded-xl border border-slate-700/80 bg-slate-950/75 overflow-hidden">
+                                {restEntries.map(([key, val]) => (
+                                  <div
+                                    key={key}
+                                    className="flex flex-col sm:flex-row sm:items-baseline sm:justify-between gap-1 px-3.5 py-2 hover:bg-white/[0.02] transition"
+                                  >
+                                    <span className="font-mono text-xs text-slate-400 shrink-0">
+                                      {key}
+                                    </span>
+                                    <span className="text-xs sm:text-sm font-medium text-slate-100 sm:text-right break-words">
+                                      {formatCellValue(val)}
+                                    </span>
+                                  </div>
+                                ))}
                               </div>
                             )}
                           </>
